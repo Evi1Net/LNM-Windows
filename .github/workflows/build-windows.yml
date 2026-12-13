@@ -1,0 +1,35 @@
+name: Build Windows installer
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Install dependencies
+        run: |
+          pip install -r requirements-windows.txt
+      - name: Self-test (imports + logic on Windows)
+        run: python tests/selftest.py
+      - name: PyInstaller
+        run: pyinstaller --noconfirm --clean netmap.spec
+      - name: Smoke test the built exe
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\NetMap\NetMap.exe -ArgumentList "--no-tray","--background" -PassThru
+          $ok = $false
+          1..30 | ForEach-Object { Start-Sleep 1; try { $h = Invoke-RestMethod http://127.0.0.1:8787/api/health; if ($h.platform -eq 'windows') { $ok = $true; break } } catch {} }
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          if (-not $ok) { Get-Content "$env:APPDATA\NetMap\netmap.log" -ErrorAction SilentlyContinue; throw "NetMap.exe did not answer /api/health" }
+      - name: Inno Setup
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetMap-Setup
+          path: dist/NetMap-Setup.exe
