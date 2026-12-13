@@ -12,6 +12,7 @@ import asyncio, ipaddress, os, re, shutil, socket, struct, subprocess, sys, time
 
 IS_WIN = os.name == "nt"
 NOWIN = 0x08000000 if IS_WIN else 0  # CREATE_NO_WINDOW: never flash a console window
+DIAG: dict = {}  # last ICMP diagnostics (Win32 error / reply status), used by tests and the System tab
 
 
 def oem_encoding() -> str:
@@ -44,7 +45,7 @@ def find_tool(name: str) -> str | None:
 
 # ---------------------------------------------------------------- interfaces
 def interfaces() -> list[dict]:
-    """[{ifname, mac, addrs:[(ip, prefixlen)]}] for every up, non-virtual IPv4 interface (psutil; Windows only)."""
+    """[{ifname, mac, addrs:[(ip, prefixlen)]}] for every up IPv4 interface (psutil; used on Windows)."""
     import psutil
     st = psutil.net_if_stats()
     out = []
@@ -93,11 +94,15 @@ def _icmp_blocking(ip: str, timeout_ms: int):
 
     lib = ctypes.WinDLL("iphlpapi", use_last_error=True)
     lib.IcmpCreateFile.restype = wintypes.HANDLE
+    lib.IcmpCreateFile.argtypes = []
+    lib.IcmpCloseHandle.argtypes = [wintypes.HANDLE]
     lib.IcmpSendEcho.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.WORD, ctypes.c_void_p,
                                  ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD]
     lib.IcmpSendEcho.restype = wintypes.DWORD
+    DIAG.clear()
     h = lib.IcmpCreateFile()
     if h in (None, -1, ctypes.c_void_p(-1).value):
+        DIAG["err"] = f"IcmpCreateFile failed: {ctypes.get_last_error()}"
         return None
     try:
         payload = b"netmap-probe-0123456789"
@@ -106,8 +111,10 @@ def _icmp_blocking(ip: str, timeout_ms: int):
         t0 = time.perf_counter()
         n = lib.IcmpSendEcho(h, dest, payload, len(payload), None, buf, len(buf), timeout_ms)
         if not n:
+            DIAG["err"] = ctypes.get_last_error()  # 11010 = request timed out
             return None
         r = REPLY.from_buffer(buf)
+        DIAG["status"] = r.Status
         if r.Status != 0:  # 0 = IP_SUCCESS; TTL expired / unreachable are not "alive"
             return None
         rtt = max(0.1, float(r.RoundTripTime) or (time.perf_counter() - t0) * 1000)
@@ -120,13 +127,14 @@ async def icmp(ip: str, timeout_ms: int = 1000):
     """-> (rtt_ms, ttl) or None."""
     try:
         return await asyncio.to_thread(_icmp_blocking, ip, timeout_ms)
-    except Exception:
+    except Exception as e:
+        DIAG["exception"] = repr(e)
         return None
 
 
 # ---------------------------------------------------------------- ARP table
 def parse_arp(text: str) -> dict[str, str]:
-    """`arp -a` (Windows) -> {ip: mac}. Static/multicast/broadcast rows are dropped."""
+    """`arp -a` (Windows) -> {ip: mac}. Multicast/broadcast rows are dropped."""
     out = {}
     for m in re.finditer(r"(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F]{2}(?:[-:][0-9a-fA-F]{2}){5})\s+(\w+)", text):
         mac = m[2].replace("-", ":").lower()
